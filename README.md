@@ -40,13 +40,14 @@ deploy/run.sh --cron                              # 印出兩行，貼進 cronta
 伺服器只聽 `127.0.0.1`，由 `cloudflared` 把 HTTPS 網址接進來，工作站不用開 port。
 
 - **不設定**（預設）：quick tunnel，網址像 `https://xxx.trycloudflare.com`，**每次重啟都會變**；`run.sh` 會把新網址存進設定並私訊給每個設好 Discord 的人。網址一變，大家要重新登入一次。
+- **quick tunnel＋系上個人網頁（選用，不設也能用）**：在 `deploy/env` 設 `REDIRECT_FILE=/homepage/<帳號>/nb/index.html` 和 `REDIRECT_URL=https://www.csie.ntu.edu.tw/~<帳號>/nb/`，那一頁會自動轉到目前的 tunnel。學生的個人網頁從 2026-12-02 起[改成申請制](https://nasalab.csie.ntu.edu.tw/news/announcement_261202_homepage.html)，要先寄信給 217ta@csie.ntu.edu.tw 啟用；`~/htdocs` 已經沒有作用。啟用後 5 分鐘內 `run.sh` 會自己把頁面寫進去。伺服器每 5 分鐘檢查一次這個網址，不通時會先收起「用 Discord 登入」按鈕（改用 `/login`），通知裡改附 tunnel 網址。不想申請就把這兩個設定留空：登入一律用 Discord 的 `/login`，網址變了 bot 會私訊新的。
 - **固定網址**：要有一個放在 Cloudflare 的網域。Cloudflare Zero Trust → Networks → Tunnels 建一個 tunnel，把你的子網域導到 `http://127.0.0.1:<PORT>`，把 token 和網址填進 `deploy/env` 的 `TUNNEL_TOKEN`、`PUBLIC_URL`。
 
 ### Discord bot
 
 1. 到 <https://discord.com/developers/applications> 建一個 application → Bot → Reset Token，複製 token，執行 `manage.py set-discord-token`。
 2. OAuth2 → URL Generator 勾 `bot`，用產生的連結把 bot 邀進一個大家都在的 Discord 伺服器（bot 只能私訊和它在同一個伺服器的人）。
-3. 每個人在網站「設定」填自己的 Discord 使用者 ID（Discord 設定 → 進階 → 開發者模式，然後在自己頭像右鍵／長按 →「複製使用者 ID」），按「傳測試訊息」確認收得到。
+3. 用計中帳號登入的人在 Discord 打 `/link` 連結自己的 Discord（用 Discord 登入的人已經連好了），再到網站「設定」按「傳測試訊息」確認收得到。
 
 bot 只用 Discord 的 REST API 發私訊，不需要一直連線，也不會讀任何訊息。
 
@@ -90,7 +91,7 @@ bot 只用 Discord 的 REST API 發私訊，不需要一直連線，也不會讀
 
 ## 本機開發測試（Windows）
 
-雙擊 `start.bat`（或 `.venv\Scripts\python.exe server.py`），先 `manage.py set-admin <你的帳號>`，再開 <http://127.0.0.1:8765>。本機沒裝 Playwright 的 Chromium 時會改用 Edge（一樣是 headless）。
+雙擊 `start.bat`（或 `.venv\Scripts\python.exe server.py`），先 `manage.py set-admin <你的帳號>`，再開 <http://127.0.0.1:28417>。本機沒裝 Playwright 的 Chromium 時會改用 Edge（一樣是 headless）。
 
 原本的單機桌面版保留在 git tag `desktop-v1`。
 

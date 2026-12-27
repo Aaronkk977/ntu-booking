@@ -78,6 +78,6 @@ if defined SETUP (
   echo Setup complete. Next time the console starts right away.
   echo.
 )
-echo Starting the server for local testing at http://127.0.0.1:8765 ...
+echo Starting the server for local testing at http://127.0.0.1:28417 ...
 .venv\Scripts\python.exe server.py
 pause

@@ -4,8 +4,7 @@ Setup: create an application at https://discord.com/developers/applications, add
 into data/config.json ("discord_token", or `python manage.py set-discord-token`), and invite the bot to a
 small server everybody is in (a bot can only DM people who share a server with it).
 
-People link their Discord account by typing /link to the bot (or by pasting their user ID in the web
-app). /link, /unlink and the Confirm / Cancel buttons on booking messages reach the server as HTTP
+People link their Discord account by typing /link to the bot, which proves it is theirs. /link, /unlink and the Confirm / Cancel buttons on booking messages reach the server as HTTP
 "interactions" at <public url>/discord/interactions. setup_interactions() registers the commands and
 points the application's Interactions Endpoint URL there whenever the public address changes. Every
 request is checked against the application's Ed25519 public key.
@@ -17,6 +16,7 @@ import queue
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from cryptography.exceptions import InvalidSignature
@@ -154,8 +154,25 @@ def send(discord_id: str, text: str, link: tuple[str, str] | None = None, button
 
 
 def url(fragment: str = "") -> str:
-    base = config.load()["public_url"] or "http://127.0.0.1:8765"
+    base = config.load()["public_url"] or "http://127.0.0.1:28417"
     return f"{base}/{fragment}"
+
+
+def fixed_page_state(fixed: str, public_url: str) -> tuple[bool, str]:
+    """(works, why not): does the fixed address (REDIRECT_URL) really forward to `public_url` right now? It
+    lives on somebody else's web server, which can be down or stop serving the page without us noticing."""
+    if fixed.rstrip("/") == public_url.rstrip("/"):  # a named tunnel: nothing in between
+        return True, ""
+    req = urllib.request.Request(urllib.parse.urljoin(fixed, f"url.txt?t={int(time.time())}"),
+                                 headers={"User-Agent": "ntu-booking"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            target = res.read(500).decode("utf-8", errors="replace").strip()
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except (OSError, ValueError) as e:
+        return False, f"連不上：{e}"
+    return (True, "") if target.rstrip("/") == public_url.rstrip("/") else (False, "轉到舊的網址")
 
 
 def _worker(log) -> None:

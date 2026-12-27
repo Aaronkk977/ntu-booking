@@ -9,10 +9,12 @@ so the server can log in again on its own when the school's login expires.
 
 Run:  python server.py        (PORT, PUBLIC_URL and NTU_BOOKING_DATA can be set in the environment)
 """
+import base64
 import hashlib
 import html as htmllib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -36,7 +38,7 @@ import robot
 import scanner
 import session
 
-HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", 8765))
+HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", 28417))
 STATIC = config.ROOT / "static"
 LOCAL_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
 
@@ -167,20 +169,32 @@ def end_web_sessions(token: str | None = None, account: str | None = None) -> No
 LOGIN_FAILS_MAX = {"a": 5, "i": 20}
 LOGIN_FAILS_WINDOW_S = 15 * 60
 _fails: dict[str, list[float]] = {}
+_fails_lock = threading.Lock()
+# Each password check runs a headless browser for up to a minute; more at once would sink the machine.
+_password_checks = threading.BoundedSemaphore(3)
 
 
-def _too_many_fails(*keys: str) -> bool:
+def _begin_attempt(*keys: str) -> float | None:
+    """Count an attempt as failed before it is tried, so that many sent at the same time can't all slip under
+    the limit. None: too many already. Otherwise hand the result to _attempt_ok() if it turns out fine."""
     now = time.monotonic()
-    for k in keys:
-        _fails[k] = [t for t in _fails.get(k, []) if now - t < LOGIN_FAILS_WINDOW_S]
-        if len(_fails[k]) >= LOGIN_FAILS_MAX[k[0]]:
-            return True
-    return False
+    with _fails_lock:
+        for k in list(_fails):
+            _fails[k] = [t for t in _fails[k] if now - t < LOGIN_FAILS_WINDOW_S]
+            if not _fails[k]:
+                del _fails[k]
+        if any(len(_fails.get(k, [])) >= LOGIN_FAILS_MAX[k[0]] for k in keys):
+            return None
+        for k in keys:
+            _fails.setdefault(k, []).append(now)
+    return now
 
 
-def _add_fail(*keys: str) -> None:
-    for k in keys:
-        _fails.setdefault(k, []).append(time.monotonic())
+def _attempt_ok(stamp: float, *keys: str) -> None:
+    with _fails_lock:
+        for k in keys:
+            if stamp in _fails.get(k, []):
+                _fails[k].remove(stamp)
 
 
 # ---------- orders (per person) ----------
@@ -488,6 +502,7 @@ def _on_robot_recover(since: datetime) -> None:
 # ---------- Discord interactions (/link, /unlink, the Confirm / Cancel buttons) ----------
 
 LINK_CODE_S = 10 * 60
+CODES_MAX = 10000
 _link_codes: dict[str, tuple[str, float]] = {}  # one-time code from /link -> (discord user id, expiry)
 _login_codes: dict[str, tuple[str, str, float]] = {}  # from /login -> (discord user id, name, expiry)
 _oauth_states: dict[str, tuple[str, float]] = {}  # 「用 Discord 登入」 -> ("", expiry), used once
@@ -513,18 +528,57 @@ def oauth_redirect() -> str:
     return (config.load().get("discord_redirect") or os.environ.get("REDIRECT_URL", "")).strip()
 
 
+FIXED_PAGE_CHECK_S = 5 * 60
+_fixed_page = {"ok": True}
+
+
+def fixed_page_ok() -> bool:
+    """The fixed address forwards here, as of the last check. 「用 Discord 登入」 comes back through it, so without
+    it the button only leads people to an error page; /login in Discord doesn't need it."""
+    return _fixed_page["ok"]
+
+
+def _check_fixed_page() -> None:
+    fixed, public = oauth_redirect(), config.load()["public_url"]
+    if not fixed or not public or any(fixed.startswith(o) for o in LOCAL_ORIGINS):
+        _fixed_page["ok"] = True
+        return
+    ok, why = notify.fixed_page_state(fixed, public)
+    if ok != _fixed_page["ok"]:
+        _fixed_page["ok"] = ok
+        if ok:
+            log("info", f"固定網址恢復正常：{fixed}")
+        else:
+            log("warn", f"固定網址不能用（{why}）：{fixed}。先收起「用 Discord 登入」按鈕，請大家在 Discord 打 /login")
+
+
+def _fixed_page_loop() -> None:
+    while True:
+        try:
+            _check_fixed_page()
+        except Exception as e:
+            log("warn", f"檢查固定網址失敗：{_err(e)}")
+        time.sleep(FIXED_PAGE_CHECK_S)
+
+
 def discord_user(access_token: str) -> dict:
-    """The Discord user an OAuth access token belongs to (scope identify)."""
-    req = urllib.request.Request(notify.API + "/users/@me", headers={
+    """The Discord user an OAuth access token belongs to (scope identify). Raises when the token was given to
+    some other application: whoever runs that one could otherwise log in here as each of its users."""
+    req = urllib.request.Request(notify.API + "/oauth2/@me", headers={
         "Authorization": f"Bearer {access_token}", "User-Agent": notify.USER_AGENT})
     with urllib.request.urlopen(req, timeout=15) as res:
-        return json.loads(res.read())
+        info = json.loads(res.read())
+    if str((info.get("application") or {}).get("id")) != str(notify.application()["id"]):
+        raise PermissionError("token of another application")
+    return info.get("user") or {}
 
 
 def _new_code(codes: dict, *value) -> str:
     now = time.monotonic()
-    for c in [c for c, v in codes.items() if v[-1] < now]:
-        del codes[c]
+    for c in [c for c, v in list(codes.items()) if v[-1] < now]:
+        codes.pop(c, None)
+    while len(codes) >= CODES_MAX:  # anybody can ask for an OAuth state; don't let them fill the memory
+        codes.pop(next(iter(codes)), None)
     code = secrets.token_urlsafe(16)
     codes[code] = (*value, now + LINK_CODE_S)
     return code
@@ -753,8 +807,21 @@ def _run_history(acct: session.Account, venue: str, since) -> None:
 
 # ---------- HTTP ----------
 
+BODY_MAX = 64 * 1024
+# What the browser may load on a response: nothing by default (JSON, small message pages). _static() and _pay()
+# allow their own script by its hash, so text that slips into a page can't run as script.
+CSP_BASE = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; "
+
+
+def _script_hash(script: str) -> str:
+    """The CSP source for one inline script (browsers hash it with LF line ends)."""
+    digest = hashlib.sha256(script.replace("\r\n", "\n").encode("utf-8")).digest()
+    return f"'sha256-{base64.b64encode(digest).decode()}'"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 120  # an idle connection; longer than cloudflared keeps one (90 s), so it never meets a closed one
 
     def log_message(self, fmt, *args):  # keep the console quiet
         pass
@@ -799,13 +866,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None):
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "same-origin")
-        for k, v in (headers or {}).items():
+        for k, v in {"Content-Type": ctype, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
+                     "Content-Security-Policy": CSP_BASE, **({"Connection": "close"} if self.close_connection else {}),
+                     **(headers or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
@@ -816,8 +880,18 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, msg: str = ""):
         self._json({"error": msg or {401: "請先登入", 403: "不允許", 404: "找不到"}.get(status, "錯誤")}, status)
 
-    def _raw(self) -> bytes:
-        length = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
+    def _raw(self) -> bytes | None:
+        """The whole request body; None when it is too long or its length makes no sense. The connection is kept
+        alive and cloudflared shares it between people, so bytes left unread would be taken for the next
+        request: whenever something may be left, the connection is closed after the answer."""
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        if self.headers.get("Transfer-Encoding"):  # not used by the page or by Discord
+            self.close_connection = True
+            return b""
+        if len(lengths) > 1 or not (lengths[0].isascii() and lengths[0].isdigit()) or int(lengths[0]) > BODY_MAX:
+            self.close_connection = True
+            return None
+        length = int(lengths[0])
         return self.rfile.read(length) if length else b""
 
     @staticmethod
@@ -844,7 +918,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404)
         ctype = {".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml",
                  ".webmanifest": "application/manifest+json", ".png": "image/png"}.get(target.suffix, "application/octet-stream")
-        self._send(200, target.read_bytes(), f"{ctype}; charset=utf-8")
+        body, headers = target.read_bytes(), {}
+        if target.suffix == ".html":
+            scripts = re.findall(r"<script>(.*?)</script>", body.decode("utf-8"), re.S)
+            headers["Content-Security-Policy"] = (
+                f"{CSP_BASE}script-src {' '.join(map(_script_hash, scripts)) or chr(39) + 'none' + chr(39)}; "
+                "img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; form-action 'self'")
+        self._send(200, body, f"{ctype}; charset=utf-8", headers)
 
     # --- dispatch ---
 
@@ -859,7 +939,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str):
         path = self.path.split("?")[0]
-        raw = self._raw() if method != "GET" else b""  # read it first: the connection is kept alive
+        raw = self._raw()  # read it first, for a GET too: the connection is kept alive
+        if raw is None:
+            return self._error(413, "資料太長或格式錯誤")
         if (method, path) == ("POST", "/discord/interactions"):
             try:
                 return self._interaction(raw)
@@ -880,7 +962,8 @@ class Handler(BaseHTTPRequestHandler):
             if (method, path) == ("POST", "/api/login/discord"):
                 return self._login_discord(body)
             if (method, path) == ("GET", "/api/login/options"):
-                return self._json({"discord_oauth": bool(oauth_redirect() and config.load()["discord_token"])})
+                return self._json({"discord_oauth": bool(oauth_redirect() and config.load()["discord_token"]
+                                                          and fixed_page_ok())})
             if (method, path) == ("POST", "/api/login/discord/start"):
                 return self._oauth_start()
             if (method, path) == ("POST", "/api/login/oauth"):
@@ -908,22 +991,24 @@ class Handler(BaseHTTPRequestHandler):
         if not name or not password:
             return self._error(400, "請輸入計中帳號和密碼")
         ip = self._client_ip()
-        if _too_many_fails(f"a:{name}", f"i:{ip}"):
+        keys = (f"a:{name}", f"i:{ip}")
+        attempt = _begin_attempt(*keys)
+        if attempt is None:
             return self._error(429, "失敗次數太多，請 15 分鐘後再試")
         # A Discord-login account that linked this 計中 account is the one to log in to.
         acct = _account_by_school(name) or session.account(name)
         if not config.is_allowed(acct.name):
-            _add_fail(f"i:{ip}")
             log("warn", f"不在允許名單的帳號嘗試登入：{name}（{ip}）")
             return self._error(403, "這個計中帳號不在允許名單裡。請在 Discord 對 bot 打 /login 登入，或找管理者加入名單")
         acct.dir.mkdir(parents=True, exist_ok=True)
         try:
-            acct.sso_login(password, school=name)
+            with _password_checks:
+                acct.sso_login(password, school=name)
         except Exception as e:
-            _add_fail(f"a:{name}", f"i:{ip}")
             log("warn", f"登入失敗：{_err(e)}", name)
             return self._error(401, "計中帳號登入沒有成功，請確認帳號密碼" if isinstance(e, session.NotLoggedIn)
                                else f"無法連到學校網站（{_err(e)}）")
+        _attempt_ok(attempt, *keys)
         credentials.save(acct.name, name, password if body.get("remember", True) else None)
         token = new_web_session(acct.name)
         log("info", "已用計中帳號登入", acct.name)
@@ -975,12 +1060,12 @@ class Handler(BaseHTTPRequestHandler):
     def _oauth_finish(self, body: dict):
         """Back from Discord with an access token (through the fixed address page): find out who it is."""
         ip = self._client_ip()
-        if _too_many_fails(f"i:{ip}"):
+        attempt = _begin_attempt(f"i:{ip}")
+        if attempt is None:
             return self._error(429, "失敗次數太多，請 15 分鐘後再試")
         entry = _oauth_states.pop(str(body.get("state") or ""), None)
         token = str(body.get("access_token") or "")
         if not entry or entry[-1] < time.monotonic() or not token:
-            _add_fail(f"i:{ip}")
             return self._error(400, "登入逾時或連結不對，請再按一次「用 Discord 登入」")
         try:
             user = discord_user(token)
@@ -995,6 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(403, "管理者已停用你的帳號")
         if not _is_member({}, discord_id):
             return self._error(403, "只有在預約系統的 Discord 伺服器裡的人才能登入，請先請管理者邀你加入")
+        _attempt_ok(attempt, f"i:{ip}")
         return self._web_login_discord(discord_id, uname)
 
     def _pay(self, order_id: str):
@@ -1002,8 +1088,9 @@ class Handler(BaseHTTPRequestHandler):
         Works from the web app (logged in) or a Discord link (?a=<account>&s=<signature> for that order)."""
         query = dict(urllib.parse.parse_qsl(urlparse(self.path).query))
         acct = self._account()
-        signed = query.get("a") and secrets.compare_digest(query.get("s", ""), pay_signature(query["a"], order_id))
-        if signed:
+        signed = query.get("a") and secrets.compare_digest(
+            query.get("s", "").encode(), pay_signature(query["a"], order_id).encode())
+        if signed and config.is_allowed(query["a"]):  # an old link stops working for somebody turned away
             acct = session.account(query["a"])
         school_page = session.BASE + orders.pay_path(order_id) if order_id.isdigit() else session.BASE + orders.ORDERS_PATH
         if acct is None or not order_id.isdigit():
@@ -1023,19 +1110,21 @@ class Handler(BaseHTTPRequestHandler):
         if "url" in hand:
             return self._send(302, b"", "text/plain", {"Location": hand["url"]})
         inputs = "".join(f'<input type="hidden" name="{htmllib.escape(n)}" value="{htmllib.escape(v)}">' for n, v in hand["fields"])
+        script = 'document.getElementById("f").submit()'
         body = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>前往付款…</title><body style="font-family:system-ui;text-align:center;padding:40px">'
                 f'<form id="f" method="{hand["method"]}" action="{htmllib.escape(hand["action"])}">{inputs}'
                 f'<p>正在前往銀行付款頁…</p><button>沒有自動跳轉就按這裡</button></form>'
-                f'<script>document.getElementById("f").submit()</script>')
-        return self._send(200, body.encode(), "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+                f'<script>{script}</script>')
+        return self._send(200, body.encode(), "text/html; charset=utf-8",
+                          {"Content-Security-Policy": f"{CSP_BASE}script-src {_script_hash(script)}"})
 
     def _page(self, title: str, text: str, link: str):
         body = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{htmllib.escape(title)}</title><body style="font-family:system-ui;padding:32px;line-height:1.6">'
                 f'<h3>{htmllib.escape(title)}</h3><p>{htmllib.escape(text)}</p>'
                 f'<p><a href="{htmllib.escape(link)}">到學校網站</a></p>')
-        return self._send(200, body.encode(), "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+        return self._send(200, body.encode(), "text/html; charset=utf-8")
 
     def _guest_get(self, path: str):
         """Not logged in: the shared search results and the heat map, read only."""
@@ -1063,7 +1152,7 @@ class Handler(BaseHTTPRequestHandler):
                 "discord_ready": bool(gcfg["discord_token"]), "school_login": acct.has_session(),
                 "login_error": acct.login_error, "has_password": credentials.load(acct.name) is not None,
                 "members": cfg.get("members", robot.DEFAULT_MEMBERS), "member_types": booker.MEMBER_TYPES,
-                "public_url": gcfg["public_url"], "home_url": oauth_redirect(),
+                "public_url": gcfg["public_url"], "home_url": oauth_redirect() if fixed_page_ok() else "",
                 **({"allowed": gcfg["allowed"], "admins": gcfg["admins"], "scan_account": config.scan_account(),
                     "discord_users": [{"account": n, "display": display_name(session.account(n))}
                                       for n in config.users() if config.is_discord_account(n)]} if admin else {}),
@@ -1124,12 +1213,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             end_web_sessions(token=self._token())
             return self._json({"ok": True}, headers=self._cookie_header("", 0))
-        if path == "/api/me/discord":
-            did = str(body.get("discord_id") or "").strip()
-            if did and not (did.isdigit() and 15 <= len(did) <= 21):
-                return self._error(400, "Discord 使用者 ID 是一串 17–20 位數字")
-            set_discord(acct, did)
-            return self._json({"ok": True})
         if path == "/api/me/school":  # link a 計中 account to this account (or log in to it again)
             school = config.normalize_account(str(body.get("account", "")))
             password = str(body.get("password") or "")
@@ -1141,15 +1224,18 @@ class Handler(BaseHTTPRequestHandler):
             if other and other is not acct:
                 return self._error(409, "這個計中帳號已經連到另一個預約網站帳號，請用那個帳號登入")
             ip = self._client_ip()
-            if _too_many_fails(f"a:{school}", f"i:{ip}"):
+            keys = (f"a:{school}", f"i:{ip}")
+            attempt = _begin_attempt(*keys)
+            if attempt is None:
                 return self._error(429, "失敗次數太多，請 15 分鐘後再試")
             try:
-                acct.sso_login(password, school=school)
+                with _password_checks:
+                    acct.sso_login(password, school=school)
             except Exception as e:
-                _add_fail(f"a:{school}", f"i:{ip}")
                 log("warn", f"連結計中帳號失敗：{_err(e)}", acct.name)
                 return self._error(401, "計中帳號登入沒有成功，請確認帳號密碼" if isinstance(e, session.NotLoggedIn)
                                    else f"無法連到學校網站（{_err(e)}）")
+            _attempt_ok(attempt, *keys)
             credentials.save(acct.name, school, password if body.get("remember", True) else None)
             log("info", f"已連結計中帳號 {school}{'' if body.get('remember', True) else '（不儲存密碼）'}", acct.name)
             start_orders(acct)
@@ -1168,6 +1254,7 @@ class Handler(BaseHTTPRequestHandler):
             acct.clear()
             _orders.pop(acct.name, None)
             (acct.dir / "orders.json").unlink(missing_ok=True)
+            _delete_snapshots(acct)
             log("info", "已取消連結計中帳號", acct.name)
             return self._json({"ok": True})
         if path == "/api/me/discord/link":  # the page opened from /link's button
@@ -1381,11 +1468,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(409, "有預訂進行中，請先取消")
             end_web_sessions(account=acct.name)
             shutil.rmtree(acct.dir, ignore_errors=True)
+            _delete_snapshots(acct)
             _orders.pop(acct.name, None)
             log("info", f"{acct.name} 刪除了自己在伺服器上的所有資料")
             ROBOT.reschedule()
             return self._json({"ok": True}, headers=self._cookie_header("", 0))
         return self._error(404)
+
+
+def _delete_snapshots(acct: session.Account) -> None:
+    """The school pages saved for debugging that show this person's orders (_orders_<account>.html, ...)."""
+    for f in config.SNAPSHOT_DIR.glob(f"_*_{acct.name}.*"):
+        f.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -1397,6 +1491,7 @@ def main() -> None:
     server.daemon_threads = True
     log("info", f"伺服器已啟動：http://{HOST}:{PORT}  公開網址：{cfg['public_url'] or '（未設定）'}")
     threading.Thread(target=_orders_loop, daemon=True, name="orders").start()
+    threading.Thread(target=_fixed_page_loop, daemon=True, name="fixed-page").start()
     ROBOT.reschedule()  # start scanning right away if any filter is enabled
     for name in config.users():  # a login saved hours ago has probably expired; find out now
         threading.Thread(target=session.account(name).check, daemon=True).start()

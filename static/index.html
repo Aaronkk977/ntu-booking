@@ -507,11 +507,6 @@
   <p style="margin:0 0 6px" id="discordState"></p>
   <p class="hint" id="discordHint">在 Discord 打 <b>/link</b> 連結，<b>/unlink</b> 取消</p>
   <div class="actions"><button type="button" id="discordTest">傳測試訊息</button></div>
-  <details class="fold"><summary>改用手動輸入使用者 ID</summary>
-    <label class="field" style="margin-top:10px"><span>Discord 使用者 ID（開發者模式 → 在自己頭像按右鍵 →「複製使用者 ID」）</span>
-      <input id="discordId" type="text" inputmode="numeric" placeholder="例：123456789012345678"></label>
-    <div class="actions"><button type="button" id="discordSave">儲存</button></div>
-  </details>
   <h3 class="sub">預訂人數</h3>
   <div class="group" id="members"></div>
   <p class="hint">羽球等場地至少 2 人</p>
@@ -637,7 +632,6 @@ function renderMe() {
   $("watchMode").title = me.can_book ? "" : "「直接訂」要先連結計中帳號（並讓伺服器記住密碼）";
   $("meLoginError").hidden = !me.login_error;
   $("meLoginError").textContent = me.login_error || "";
-  if (document.activeElement !== $("discordId")) $("discordId").value = me.discord_id || "";
   $("discordTest").disabled = !me.discord_id || !me.discord_ready;
   $("discordState").innerHTML = me.discord_id ? '<span class="pill ok">已連結 Discord</span>' : '<span class="pill warn">還沒連結 Discord</span>';
   if (!me.discord_ready) $("discordHint").textContent = "伺服器還沒設定 Discord bot";
@@ -724,11 +718,6 @@ $("deleteMe").onclick = guard(async () => {
   await api("/api/me", { method: "DELETE" });
   showLogin();
   toast("已刪除");
-});
-$("discordSave").onclick = guard(async () => {
-  await api("/api/me/discord", { method: "POST", body: JSON.stringify({ discord_id: $("discordId").value.trim() }) });
-  await loadMe();
-  toast("已儲存 Discord ID");
 });
 $("discordTest").onclick = guard(async () => {
   await api("/api/me/discord/test", { method: "POST" });

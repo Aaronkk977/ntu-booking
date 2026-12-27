@@ -13,8 +13,8 @@
   python manage.py write-redirect               rewrite the fixed-address page (REDIRECT_FILE) now
 
 A quick tunnel's address changes on every restart. With REDIRECT_FILE set (deploy/env), e.g. to
-~/htdocs/nb/index.html on the CSIE workstations, a tiny static page there forwards to the current address,
-so https://www.csie.ntu.edu.tw/~<you>/nb/ (REDIRECT_URL) keeps working as a bookmark.
+/homepage/<you>/nb/index.html on the CSIE workstations, a tiny static page there forwards to the current
+address, so https://www.csie.ntu.edu.tw/~<you>/nb/ (REDIRECT_URL) keeps working as a bookmark.
 """
 import getpass
 import html
@@ -80,11 +80,11 @@ def main(argv: list[str]) -> None:
         cfg["public_url"] = args[0].rstrip("/")
         config.save(cfg)
         print(f"public_url = {cfg['public_url']}")
+        _write_redirect(cfg["public_url"])  # first: Discord may take a minute or two to accept the address
         _discord_setup()  # Discord must send /link and button presses to the new address
-        _write_redirect(cfg["public_url"])
         if changed and "--notify" in args:
             fixed = os.environ.get("REDIRECT_URL", "").strip()
-            if fixed:
+            if fixed and _fixed_page_ok(fixed, cfg["public_url"]):
                 _notify_everybody(f"🔗 伺服器重新啟動過，網站要重新登入一次：打開 {fixed} 登入，或在 Discord 打 /login。", fixed)
             else:
                 _notify_everybody(f"🔗 場地預約的新網址：{cfg['public_url']}")
@@ -161,12 +161,30 @@ a{{color:#6ea2ff}}img{{width:96px;height:96px;image-rendering:pixelated;border-r
 ICONS = ("favicon-32.png", "icon-192.png", "icon-512.png", "apple-touch-icon.png")
 
 
-def _write_redirect(url: str) -> None:
-    """Point the fixed-address page (REDIRECT_FILE, if set) at the current public address."""
+def _write_redirect(url: str) -> bool:
+    """Point the fixed-address page (REDIRECT_FILE, if set) at the current public address. A web space that
+    can't be written (not enabled yet, moved, over quota) must not keep people from getting the new address."""
     target = os.environ.get("REDIRECT_FILE", "").strip()
     if not target or not url.startswith("https://"):
-        return
-    page = Path(os.path.expanduser(target))
+        return False
+    try:
+        _write_redirect_files(Path(os.path.expanduser(target)), url)
+    except OSError as e:
+        print(f"轉址頁沒有寫成功（{e}）。REDIRECT_FILE 的位置對嗎？系上的個人網頁啟用了嗎？")
+        return False
+    return True
+
+
+def _fixed_page_ok(fixed: str, url: str) -> bool:
+    import notify
+
+    ok, why = notify.fixed_page_state(fixed, url)
+    if not ok:
+        print(f"固定網址目前不能用（{why}）：{fixed}，改為私訊大家 tunnel 的網址")
+    return ok
+
+
+def _write_redirect_files(page: Path, url: str) -> None:
     page.parent.mkdir(parents=True, exist_ok=True)
     page.write_text(REDIRECT_PAGE.format(url_js=json.dumps(url), url_attr=html.escape(url)), encoding="utf-8")
     (page.parent / "url.txt").write_text(url + "\n", encoding="utf-8")

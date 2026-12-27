@@ -12,13 +12,14 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 DIR=$(pwd)
 export PATH="$HOME/.local/bin:$PATH"
-PORT=8765
+PORT=28417
 TUNNEL_TOKEN=""
 [ -f deploy/env ] && . deploy/env
 export PORT PUBLIC_URL="${PUBLIC_URL:-}" PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-}"
 export REDIRECT_FILE="${REDIRECT_FILE:-}" REDIRECT_URL="${REDIRECT_URL:-}"
 [ -z "$PUBLIC_URL" ] && unset PUBLIC_URL
 [ -z "$PLAYWRIGHT_BROWSERS_PATH" ] && unset PLAYWRIGHT_BROWSERS_PATH
+umask 077  # logs and pid files are nobody else's business on a shared machine
 LOGS=data/logs
 mkdir -p "$LOGS"
 HOST=$(hostname -s)
@@ -59,27 +60,53 @@ if ! alive data/server.pid server.py; then
   echo "$HOST $!" > data/server.pid
 fi
 
+# The quick tunnel's address, from its log. Not api.trycloudflare.com: that one shows up in the error message
+# when Cloudflare gives no tunnel, and must never become the public address.
+quick_url() {
+  grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$LOGS/tunnel.log" 2>/dev/null | grep -v '//api\.' | head -1
+}
+
+publish() {  # save the address, rewrite the fixed-address page, tell everybody
+  .venv/bin/python manage.py set-public-url "$1" --notify >> "$LOGS/server.log" 2>&1 && echo "$1" > data/tunnel.url
+  echo "public address: $1"
+}
+
 if ! alive data/tunnel.pid cloudflared; then
   if [ -n "$TUNNEL_TOKEN" ]; then
     # A named tunnel: fixed address (PUBLIC_URL), routed to 127.0.0.1:$PORT in the Cloudflare dashboard.
-    nohup cloudflared tunnel --no-autoupdate run --token "$TUNNEL_TOKEN" >> "$LOGS/tunnel.log" 2>&1 &
+    # The token goes in the environment: a command line can be read by everybody on the machine (ps).
+    TUNNEL_TOKEN="$TUNNEL_TOKEN" nohup cloudflared tunnel --no-autoupdate run >> "$LOGS/tunnel.log" 2>&1 &
     echo "$HOST $!" > data/tunnel.pid
   else
     # A quick tunnel: a new random https://*.trycloudflare.com address every start, sent to everybody on Discord.
     : > "$LOGS/tunnel.log"
+    rm -f data/tunnel.url
     nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >> "$LOGS/tunnel.log" 2>&1 &
     echo "$HOST $!" > data/tunnel.pid
     url=""
     for _ in $(seq 40); do
-      url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$LOGS/tunnel.log" | head -1)
+      url=$(quick_url)
       [ -n "$url" ] && break
       sleep 1
     done
     if [ -n "$url" ]; then
-      .venv/bin/python manage.py set-public-url "$url" --notify >> "$LOGS/server.log" 2>&1
-      echo "public address: $url"
+      publish "$url"
     else
-      echo "cloudflared gave no address yet; see $LOGS/tunnel.log" >&2
+      echo "cloudflared gave no address yet; the next run looks again. See $LOGS/tunnel.log" >&2
     fi
+  fi
+elif [ -z "$TUNNEL_TOKEN" ] && [ ! -f data/tunnel.url ] && [ "$(cut -d' ' -f1 data/tunnel.pid)" = "$HOST" ]; then
+  # Running, but its address came too late for the run that started it (or saving it failed).
+  url=$(quick_url)
+  [ -n "$url" ] && publish "$url"
+fi
+
+# The web space of the fixed address may be enabled (or emptied) while the service is running.
+if [ -n "$REDIRECT_FILE" ]; then
+  page_dir=$(dirname "$REDIRECT_FILE")
+  want=$(cat data/tunnel.url 2>/dev/null)
+  have=$(cat "$page_dir/url.txt" 2>/dev/null)
+  if { [ -z "$have" ] || { [ -n "$want" ] && [ "$have" != "$want" ]; }; } && { [ -w "$page_dir" ] || [ -w "$(dirname "$page_dir")" ]; }; then
+    .venv/bin/python manage.py write-redirect >> "$LOGS/server.log" 2>&1
   fi
 fi
